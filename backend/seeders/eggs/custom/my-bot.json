@@ -1,0 +1,58 @@
+{
+  "name": "My Discord Bot",
+  "description": "Auto startup Node.js bot",
+  "softwareType": "nodejs",
+  "startup": "auto",
+  "variables": [
+    {
+      "env": "GIT_ADDRESS",
+      "name": "Git Repo",
+      "default": ""
+    },
+    {
+      "env": "BRANCH",
+      "name": "Branch",
+      "default": ""
+    },
+    {
+      "env": "AUTO_UPDATE",
+      "name": "Auto Update",
+      "default": "1"
+    },
+    {
+      "env": "USER_UPLOAD",
+      "name": "Upload Files",
+      "default": "0"
+    },
+    {
+      "env": "MAIN_FILE",
+      "name": "Main File (optional)",
+      "default": ""
+    },
+    {
+      "env": "NODE_PACKAGES",
+      "name": "Additional Node packages",
+      "default": ""
+    },
+    {
+      "env": "UNNODE_PACKAGES",
+      "name": "Uninstall Node packages",
+      "default": ""
+    },
+    {
+      "env": "USERNAME",
+      "name": "Git Username",
+      "default": ""
+    },
+    {
+      "env": "ACCESS_TOKEN",
+      "name": "Git Access Token",
+      "default": ""
+    },
+    {
+      "env": "NODE_ARGS",
+      "name": "Additional Arguments",
+      "default": ""
+    }
+  ]
+}
