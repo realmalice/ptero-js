@@ -1,0 +1,31 @@
+# Run ONE of the bots (they expose the same commands). Using both with the same
+# Discord token would make them fight over interactions, so each has its own profile:
+#
+#   docker compose --profile node up -d --build
+#   docker compose --profile python up -d --build
+#
+# Copy node-bot/.env.example -> node-bot/.env (or python-bot/...) and fill it in first.
+# If your panel (ptero-js / Pterodactyl) runs on the SAME host, PANEL_URL=http://localhost:3000
+# will NOT work inside a container; use http://host.docker.internal:3000 (the extra_hosts line
+# below makes that work on Linux) or your public panel URL.
+
+services:
+  bot-node:
+    profiles: ["node"]
+    build: ./node-bot
+    env_file: ./node-bot/.env
+    extra_hosts: ["host.docker.internal:host-gateway"]
+    volumes: ["node-data:/app/data"]
+    restart: unless-stopped
+
+  bot-python:
+    profiles: ["python"]
+    build: ./python-bot
+    env_file: ./python-bot/.env
+    extra_hosts: ["host.docker.internal:host-gateway"]
+    volumes: ["python-data:/app/data"]
+    restart: unless-stopped
+
+volumes:
+  node-data:
+  python-data:
