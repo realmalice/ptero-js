@@ -8,7 +8,7 @@ import { ensureJavaRuntime } from '../minecraft/java';
 import { installMinecraftServer, SupportedSoftware, writeEulaFile, writeServerProperties } from '../minecraft/software';
 import { logger } from '../utils/logger';
 import { buildSafeServerJavaArgs } from '../utils/startup';
-import { buildChildEnv, buildGenericLaunch, installGenericServer, isGenericSoftware, resolveWorkDir } from './generic';
+import { buildChildEnv, buildGenericLaunch, installGenericServer, hasMissingNodeDependencies, detectMainFile, isGenericSoftware, resolveWorkDir } from './generic';
 
 export type ServerPowerState = 'offline' | 'starting' | 'running' | 'stopping';
 
@@ -692,16 +692,23 @@ class ServerProcessManager {
             throw new Error(msg);
         };
 
-        if (!fs.existsSync(workDir) || fs.readdirSync(workDir).length === 0) {
-            this.appendLog(server.uuid, managed, 'No files found — running installer first...', 'daemon message');
+        const empty = !fs.existsSync(workDir) || fs.readdirSync(workDir).length === 0;
+        const missingDeps = software === 'nodejs' && hasMissingNodeDependencies(workDir);
+        const autoUpdate = ['1', 'true'].includes((envMap.AUTO_UPDATE || '0').toLowerCase())
+            && fs.existsSync(path.join(serverDir, '.git'));
+        if (empty || missingDeps || autoUpdate) {
+            this.appendLog(server.uuid, managed, 'Running installer before start...', 'daemon message');
             await this.installServer(server.id);
         }
         if (!fs.existsSync(workDir)) fail(`Start directory "${envMap.START_DIR || '.'}" does not exist. Check the Startup tab.`);
 
+        const auto = !server.startup?.trim() || server.startup.trim().toLowerCase() === 'auto';
+        const template = auto ? (software === 'nodejs' ? 'node {{MAIN_FILE}}' : 'python3 {{MAIN_FILE}}') : server.startup;
         const { command, args } = buildGenericLaunch(
-            server.startup,
+            template,
             {
                 ...envMap,
+                MAIN_FILE: detectMainFile(workDir, software, envMap.MAIN_FILE),
                 SERVER_MEMORY: server.memory,
                 SERVER_IP: server.primary_ip || '0.0.0.0',
                 SERVER_PORT: server.primary_port || 25565,
