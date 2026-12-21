@@ -1,0 +1,53 @@
+{
+  "name": "My Python Bot",
+  "description": "Auto startup Python bot",
+  "softwareType": "python",
+  "startup": "auto",
+  "variables": [
+    {
+      "env": "GIT_ADDRESS",
+      "name": "Git Repo Address",
+      "default": ""
+    },
+    {
+      "env": "BRANCH",
+      "name": "Git Branch",
+      "default": ""
+    },
+    {
+      "env": "USER_UPLOAD",
+      "name": "User Uploaded Files",
+      "default": "0"
+    },
+    {
+      "env": "AUTO_UPDATE",
+      "name": "Auto Update",
+      "default": "1"
+    },
+    {
+      "env": "PY_FILE",
+      "name": "App py file",
+      "default": ""
+    },
+    {
+      "env": "PY_PACKAGES",
+      "name": "Additional Python packages",
+      "default": ""
+    },
+    {
+      "env": "USERNAME",
+      "name": "Git Username",
+      "default": ""
+    },
+    {
+      "env": "ACCESS_TOKEN",
+      "name": "Git Access Token",
+      "default": ""
+    },
+    {
+      "env": "REQUIREMENTS_FILE",
+      "name": "Requirements file",
+      "default": "requirements.txt"
+    }
+  ]
+}
