@@ -576,7 +576,16 @@ router.get('/servers/new', async (req: Request, res: Response) => {
     );
     const nests = await db.query<any>('SELECT * FROM nests ORDER BY id ASC');
     const eggs = await db.query<any>('SELECT * FROM eggs ORDER BY id ASC');
-    await renderAdmin(req, res, 'servers-new', { users, node, freeAllocations, nests, eggs });
+    // Egg variables are rendered on the form for non-Java eggs (Discord bots etc.)
+    const eggVars: Record<number, any[]> = {};
+    const botEggIds = eggs.filter((e: any) => e.software_type === 'nodejs' || e.software_type === 'python').map((e: any) => e.id);
+    for (const eggId of botEggIds) {
+        eggVars[eggId] = await db.query<any>(
+            'SELECT name, description, env_variable, default_value FROM egg_variables WHERE egg_id = ? AND user_editable = 1 ORDER BY id ASC',
+            [eggId]
+        );
+    }
+    await renderAdmin(req, res, 'servers-new', { users, node, freeAllocations, nests, eggs, eggVars });
 });
 
 router.post('/servers/new', async (req: Request, res: Response) => {
@@ -663,6 +672,11 @@ router.post('/servers/new', async (req: Request, res: Response) => {
         let val = ev.default_value;
         if (ev.env_variable === 'MINECRAFT_VERSION' && minecraft_version) {
             val = String(minecraft_version).trim();
+        }
+        // Values typed on the create form for Node.js / Python eggs (fields are named var_<ENV_NAME>)
+        const submitted = req.body?.[`var_${ev.env_variable}`];
+        if ((egg.software_type === 'nodejs' || egg.software_type === 'python') && typeof submitted === 'string') {
+            val = submitted.trim().slice(0, 1000);
         }
         await db.execute('INSERT INTO server_variables (server_id, variable_id, variable_value) VALUES (?, ?, ?)', [
             serverId,

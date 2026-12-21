@@ -115,10 +115,11 @@
                         <label for="pEggId">Server Software (Egg)</label>
                         <select id="pEggId" name="egg_id" class="form-control">
                             <% for (const e of eggs) { %>
-                            <option value="<%= e.id %>" data-startup="<%= e.startup %>"><%= e.name %></option>
+                            <option value="<%= e.id %>" data-startup="<%= e.startup %>" data-nest="<%= e.nest_id %>" data-software="<%= e.software_type %>"><%= e.name %></option>
                             <% } %>
                         </select>
                     </div>
+                    <div id="mcFields">
                     <div class="form-group">
                         <label for="pMinecraftVersion">Minecraft Version</label>
                         <input type="text" id="pMinecraftVersion" name="minecraft_version" class="form-control" value="latest" placeholder="e.g. 1.21.4 or latest">
@@ -134,6 +135,20 @@
                             <option value="java:11">Java 11 (MC 1.16.5)</option>
                             <option value="java:8">Java 8 (MC 1.8 - 1.16.5)</option>
                         </select>
+                    </div>
+                    </div>
+                    <div id="botFields">
+                        <% for (const e of eggs) { if (!(eggVars && eggVars[e.id])) continue; %>
+                        <div class="egg-vars" data-egg="<%= e.id %>" style="display:none">
+                            <% for (const v of eggVars[e.id]) { %>
+                            <div class="form-group">
+                                <label><%= v.name %> <small class="text-muted"><code><%= v.env_variable %></code></small></label>
+                                <input type="<%= /TOKEN|KEY|SECRET|PASSWORD/.test(v.env_variable) ? 'password' : 'text' %>" class="form-control" name="var_<%= v.env_variable %>" value="<%= v.default_value %>" autocomplete="off" disabled>
+                                <p class="text-muted small"><%= v.description %></p>
+                            </div>
+                            <% } %>
+                        </div>
+                        <% } %>
                     </div>
                 </div>
             </div>
@@ -164,16 +179,37 @@
 
 <script>
 document.addEventListener('DOMContentLoaded', function() {
+    var nestSelect = document.getElementById('pNestId');
     var eggSelect = document.getElementById('pEggId');
     var startupInput = document.getElementById('pStartup');
-    if (eggSelect && startupInput) {
-        eggSelect.addEventListener('change', function() {
-            var opt = eggSelect.options[eggSelect.selectedIndex];
-            if (opt && opt.dataset.startup) {
-                startupInput.value = opt.dataset.startup;
-            }
+    var mcFields = document.getElementById('mcFields');
+    var allEggOptions = Array.prototype.slice.call(eggSelect.options).map(function(o) { return o.cloneNode(true); });
+
+    function syncEgg() {
+        var opt = eggSelect.options[eggSelect.selectedIndex];
+        if (!opt) return;
+        if (opt.dataset.startup) startupInput.value = opt.dataset.startup;
+        var isBot = opt.dataset.software === 'nodejs' || opt.dataset.software === 'python';
+        mcFields.style.display = isBot ? 'none' : '';
+        document.querySelectorAll('.egg-vars').forEach(function(box) {
+            var active = isBot && box.dataset.egg === opt.value;
+            box.style.display = active ? '' : 'none';
+            box.querySelectorAll('input').forEach(function(i) { i.disabled = !active; });
         });
     }
+
+    function syncNest() {
+        var nestId = nestSelect.value;
+        eggSelect.innerHTML = '';
+        allEggOptions.forEach(function(o) {
+            if (o.dataset.nest === nestId) eggSelect.appendChild(o.cloneNode(true));
+        });
+        syncEgg();
+    }
+
+    nestSelect.addEventListener('change', syncNest);
+    eggSelect.addEventListener('change', syncEgg);
+    syncNest();
 });
 </script>
 
