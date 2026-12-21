@@ -9,6 +9,7 @@ import { installMinecraftServer, SupportedSoftware, writeEulaFile, writeServerPr
 import { logger } from '../utils/logger';
 import { buildSafeServerJavaArgs } from '../utils/startup';
 import { buildChildEnv, buildGenericLaunch, installGenericServer, hasMissingNodeDependencies, detectMainFile, isGenericSoftware, resolveWorkDir } from './generic';
+import { limitCpu, memoryCeiling, readGroupUsage } from './resources';
 
 export type ServerPowerState = 'offline' | 'starting' | 'running' | 'stopping';
 
@@ -37,6 +38,8 @@ interface ManagedServer {
     diskSizeUpdatedAt: number;
     diskSizePromise: Promise<number> | null;
     pendingFileLogs: string[];
+    memoryCeilingBytes: number;
+    overMemorySamples: number;
     logFlushTimer: NodeJS.Timeout | null;
     stats: ServerStats;
 }
@@ -44,8 +47,11 @@ interface ManagedServer {
 type WsListener = (event: string, data: string) => void;
 
 const MAX_LOG_BUFFER = 500;
-const DISK_CACHE_TTL_MS = 20_000;
-const LOG_FLUSH_INTERVAL_MS = 100;
+// Walking node_modules is CPU-heavy; file operations invalidate this cache anyway.
+const DISK_CACHE_TTL_MS = 5 * 60_000;
+const LOG_TAIL_BYTES = 128 * 1024;
+const MAX_LINE_LENGTH = 4000;
+const LOG_FLUSH_INTERVAL_MS = 500;
 const LOG_FLUSH_BATCH_SIZE = 64;
 
 export const JTG_TERMINAL_PRELUDE = '\u001b[1m\u001b[33mcontainer@JTG STUDIO~ \u001b[0m';
@@ -104,25 +110,6 @@ export async function computeDirectorySizeAsync(dirPath: string): Promise<number
     return total;
 }
 
-async function readProcessMemoryAndCpuAsync(pid: number): Promise<{ rssBytes: number; cpuTicks: number } | null> {
-    try {
-        const [statusStr, statStr] = await Promise.all([
-            fs.promises.readFile(`/proc/${pid}/status`, 'utf8'),
-            fs.promises.readFile(`/proc/${pid}/stat`, 'utf8'),
-        ]);
-        const vmRssMatch = statusStr.match(/VmRSS:\s+(\d+)\s+kB/);
-        const rssBytes = vmRssMatch ? Number(vmRssMatch[1]) * 1024 : 0;
-
-        const rparen = statStr.lastIndexOf(')');
-        const fields = statStr.slice(rparen + 2).split(/\s+/);
-        const utime = Number(fields[11] || 0);
-        const stime = Number(fields[12] || 0);
-        return { rssBytes, cpuTicks: utime + stime };
-    } catch {
-        return null;
-    }
-}
-
 async function readHostNetworkBytesAsync(): Promise<{ rx: number; tx: number }> {
     try {
         const netDev = await fs.promises.readFile('/proc/net/dev', 'utf8');
@@ -141,6 +128,22 @@ async function readHostNetworkBytesAsync(): Promise<{ rx: number; tx: number }> 
     } catch {
         return { rx: 0, tx: 0 };
     }
+}
+
+/**
+ * Signals the server process AND everything it spawned (shards, npm, wrappers).
+ * Children are spawned `detached`, so each one leads its own process group.
+ */
+export function signalTree(child: ChildProcess, signal: NodeJS.Signals): void {
+    if (child.pid && process.platform !== 'win32') {
+        try {
+            process.kill(-child.pid, signal);
+            return;
+        } catch {
+            // group already gone, fall back to the direct child
+        }
+    }
+    child.kill(signal);
 }
 
 class ServerProcessManager {
@@ -199,7 +202,15 @@ class ServerProcessManager {
             let initialLogs: string[] = [];
             if (fs.existsSync(logFile)) {
                 try {
-                    initialLogs = fs.readFileSync(logFile, 'utf8').split('\n').filter(Boolean).slice(-MAX_LOG_BUFFER);
+                    const size = fs.statSync(logFile).size;
+                    const tail = Buffer.alloc(Math.min(size, LOG_TAIL_BYTES));
+                    const fd = fs.openSync(logFile, 'r');
+                    try {
+                        fs.readSync(fd, tail, 0, tail.length, size - tail.length);
+                    } finally {
+                        fs.closeSync(fd);
+                    }
+                    initialLogs = tail.toString('utf8').split('\n').filter(Boolean).slice(-MAX_LOG_BUFFER);
                 } catch {
                     initialLogs = [];
                 }
@@ -219,6 +230,8 @@ class ServerProcessManager {
                 diskSizeUpdatedAt: 0,
                 diskSizePromise: null,
                 pendingFileLogs: [],
+                memoryCeilingBytes: 0,
+                overMemorySamples: 0,
                 logFlushTimer: null,
                 stats: {
                     memory_bytes: 0,
@@ -251,6 +264,16 @@ class ServerProcessManager {
         };
     }
 
+    /** Scheduled auto-restarts, so Stop/Kill can cancel them. */
+    private restartTimers = new Map<string, ReturnType<typeof setTimeout>>();
+    /** Starts in progress, so two callers can never spawn two processes. */
+    private pendingStarts = new Map<number, Promise<void>>();
+
+    private cancelAutoRestart(uuid: string): void {
+        clearTimeout(this.restartTimers.get(uuid));
+        this.restartTimers.delete(uuid);
+    }
+
     emit(uuid: string, event: string, data: string): void {
         const set = this.listeners.get(uuid);
         if (!set) return;
@@ -279,7 +302,7 @@ class ServerProcessManager {
     }
 
     private appendLog(uuid: string, managed: ManagedServer, line: string, wsEvent = 'console output'): void {
-        const clean = line.replace(/\r?\n$/, '');
+        const clean = line.replace(/\r?\n$/, '').slice(0, MAX_LINE_LENGTH);
         managed.logs.push(clean);
         if (managed.logs.length > MAX_LOG_BUFFER) {
             managed.logs.shift();
@@ -422,7 +445,10 @@ class ServerProcessManager {
                 break;
             case 'restart':
                 await this.stopServer(serverId, false);
-                await this.waitForOffline(server.uuid, 16000);
+                await this.waitForOffline(server.uuid, 25000);
+                if (this.getState(server.uuid) !== 'offline') {
+                    throw new Error('Server did not stop in time; use Kill, then Start.');
+                }
                 await this.startServer(serverId);
                 break;
         }
@@ -448,7 +474,16 @@ class ServerProcessManager {
         );
     }
 
-    async startServer(serverId: number): Promise<void> {
+    startServer(serverId: number): Promise<void> {
+        let pending = this.pendingStarts.get(serverId);
+        if (!pending) {
+            pending = this.launchServer(serverId).finally(() => this.pendingStarts.delete(serverId));
+            this.pendingStarts.set(serverId, pending);
+        }
+        return pending;
+    }
+
+    private async launchServer(serverId: number): Promise<void> {
         const [{ server, envMap }, defaultJavaSetting] = await Promise.all([
             this.loadServerContext(serverId),
             db.queryOne<{ value: string }>(
@@ -541,6 +576,7 @@ class ServerProcessManager {
         const child = spawn(javaCheck.runtime.path, jvmArgs, {
             cwd: serverDir,
             stdio: ['pipe', 'pipe', 'pipe'],
+            detached: process.platform !== 'win32',
             env: {
                 PATH: process.env.PATH || '/usr/local/bin:/usr/bin:/bin',
                 HOME: serverDir,
@@ -572,6 +608,12 @@ class ServerProcessManager {
     /** Wires logging, state tracking, exit handling and the auto-restart policy to a spawned child. */
     private attachChild(serverId: number, server: any, managed: ManagedServer, child: ChildProcess): void {
         managed.process = child;
+        managed.overMemorySamples = 0;
+        managed.lastCpuTicks = null;
+        const isJava = !isGenericSoftware(server.software_type);
+        managed.stats.memory_limit_bytes = Number(server.memory || 0) * 1024 * 1024;
+        managed.memoryCeilingBytes = Number(server.oom_disabled) ? 0 : memoryCeiling(Number(server.memory), isJava);
+        limitCpu(child, Number(server.cpu), (msg) => this.appendLog(server.uuid, managed, msg, 'daemon error'));
 
         let doneToken = ')! For help, type ';
         try {
@@ -623,6 +665,13 @@ class ServerProcessManager {
             this.emit(server.uuid, 'status', 'offline');
         });
 
+        // If the main process dies but a sub-process survives, it holds the pipes open and
+        // 'close' never fires. Kill whatever is left after a short grace period.
+        child.on('exit', () => {
+            const reaper = setTimeout(() => signalTree(child, 'SIGKILL'), 3000);
+            child.once('close', () => clearTimeout(reaper));
+        });
+
         child.on('close', (code, signal) => {
             if (stdoutCarry) {
                 processLine(stdoutCarry);
@@ -661,11 +710,13 @@ class ServerProcessManager {
                 if (managed.restartTimestamps.length < 3) {
                     managed.restartTimestamps.push(now);
                     this.appendLog(server.uuid, managed, 'Auto-restarting server in 3 seconds...', 'daemon message');
-                    setTimeout(() => {
+                    this.cancelAutoRestart(server.uuid);
+                    this.restartTimers.set(server.uuid, setTimeout(() => {
+                        this.restartTimers.delete(server.uuid);
                         this.startServer(serverId).catch((e) =>
                             this.appendLog(server.uuid, managed, `Auto-restart failed: ${e.message}`, 'daemon error')
                         );
-                    }, 3000);
+                    }, 3000));
                 } else {
                     this.appendLog(
                         server.uuid,
@@ -727,10 +778,18 @@ class ServerProcessManager {
         this.emit(server.uuid, 'status', 'starting');
         this.appendLog(server.uuid, managed, `Starting ${software} process: ${command} ${args.join(' ')}`, 'daemon message');
 
+        const childEnv = buildChildEnv(this.baseChildEnv(serverDir, server.primary_port), envMap, software);
+        childEnv.MALLOC_ARENA_MAX ||= '2';
+        const heapMb = Number(server.memory || 0);
+        if (software === 'nodejs' && heapMb > 0) {
+            childEnv.NODE_OPTIONS = `--max-old-space-size=${Math.max(64, Math.floor(heapMb * 0.75))}`;
+        }
+
         const child = spawn(command, args, {
             cwd: workDir,
             stdio: ['pipe', 'pipe', 'pipe'],
-            env: buildChildEnv(this.baseChildEnv(serverDir, server.primary_port), envMap, software),
+            detached: process.platform !== 'win32',
+            env: childEnv,
         });
         managed.process = child;
         this.attachChild(server.id, server, managed, child);
@@ -738,6 +797,8 @@ class ServerProcessManager {
 
     async stopServer(serverId: number, forceKill = false): Promise<void> {
         const { server } = await this.loadServerContext(serverId);
+        // Stop/Kill during the 3s crash-restart delay must cancel that restart.
+        this.cancelAutoRestart(server.uuid);
         const managed = this.servers.get(server.uuid);
         if (!managed || !managed.process) {
             if (managed) {
@@ -747,23 +808,27 @@ class ServerProcessManager {
             return;
         }
 
+        // A second Stop click must not stack another kill timer.
+        if (!forceKill && managed.state === 'stopping') return;
+
         managed.stopRequested = true;
         managed.state = 'stopping';
         this.emit(server.uuid, 'status', 'stopping');
 
+        const child = managed.process;
         if (forceKill) {
-            managed.process.kill('SIGKILL');
+            signalTree(child, 'SIGKILL');
             return;
         }
 
         const stopCmd = server.config_stop || 'stop';
         if (isGenericSoftware(server.software_type) || stopCmd.startsWith('^')) {
             // No console "stop" command for bots: SIGINT == Ctrl+C, escalate if it hangs.
-            managed.process.kill('SIGINT');
+            signalTree(child, 'SIGINT');
             managed.stopTimer = setTimeout(() => {
-                if (managed.process) {
+                if (managed.process === child) {
                     this.appendLog(server.uuid, managed, 'Graceful stop timed out; sending SIGKILL...', 'daemon message');
-                    managed.process.kill('SIGKILL');
+                    signalTree(child, 'SIGKILL');
                 }
             }, 10000);
             return;
@@ -777,12 +842,12 @@ class ServerProcessManager {
         }
 
         managed.stopTimer = setTimeout(() => {
-            if (managed.process) {
+            if (managed.process === child) {
                 this.appendLog(server.uuid, managed, 'Graceful stop timed out; sending SIGTERM...', 'daemon message');
-                managed.process.kill('SIGTERM');
+                signalTree(child, 'SIGTERM');
                 setTimeout(() => {
-                    if (managed.process) {
-                        managed.process.kill('SIGKILL');
+                    if (managed.process === child) {
+                        signalTree(child, 'SIGKILL');
                     }
                 }, 5000);
             }
@@ -799,6 +864,7 @@ class ServerProcessManager {
     }
 
     async stopAllServers(): Promise<void> {
+        for (const uuid of [...this.restartTimers.keys()]) this.cancelAutoRestart(uuid);
         const promises: Promise<void>[] = [];
         for (const managed of this.servers.values()) {
             if (managed.process) {
@@ -806,6 +872,13 @@ class ServerProcessManager {
             }
         }
         await Promise.allSettled(promises);
+        // Detached children outlive the panel, so wait for them and force-kill stragglers.
+        const deadline = Date.now() + 12000;
+        const alive = () => Array.from(this.servers.values()).filter((m) => m.process);
+        while (alive().length && Date.now() < deadline) {
+            await new Promise((r) => setTimeout(r, 250));
+        }
+        for (const m of alive()) signalTree(m.process!, 'SIGKILL');
         await Promise.allSettled(Array.from(this.servers.values()).map((m) => this.flushLogFile(m)));
     }
 
@@ -818,18 +891,14 @@ class ServerProcessManager {
 
         this.isSampling = true;
         try {
-            const [net, procResults] = await Promise.all([
+            const [net, usage] = await Promise.all([
                 readHostNetworkBytesAsync(),
-                Promise.all(
-                    activeServers.map(async (managed) => ({
-                        managed,
-                        procStats: await readProcessMemoryAndCpuAsync(managed.process!.pid!),
-                    }))
-                ),
+                readGroupUsage(new Set(activeServers.map((m) => m.process!.pid!))),
             ]);
             const now = Date.now();
 
-            for (const { managed, procStats } of procResults) {
+            for (const managed of activeServers) {
+                const procStats = managed.process?.pid ? usage.get(managed.process.pid) : undefined;
                 if (procStats) {
                     managed.stats.memory_bytes = procStats.rssBytes;
                     if (managed.lastCpuTicks !== null && managed.lastSampleAt !== null) {
@@ -840,6 +909,14 @@ class ServerProcessManager {
                     }
                     managed.lastCpuTicks = procStats.cpuTicks;
                     managed.lastSampleAt = now;
+
+                    const over = managed.memoryCeilingBytes > 0 && procStats.rssBytes > managed.memoryCeilingBytes;
+                    managed.overMemorySamples = over ? managed.overMemorySamples + 1 : 0;
+                    // Three samples in a row (~6s), so short spikes are tolerated.
+                    if (managed.overMemorySamples === 3 && managed.process) {
+                        this.appendLog(managed.uuid, managed, 'Memory limit exceeded; killing server.', 'daemon error');
+                        signalTree(managed.process, 'SIGKILL');
+                    }
                 }
                 managed.stats.uptime = managed.startedAt ? now - managed.startedAt : 0;
                 managed.stats.network = { rx_bytes: net.rx, tx_bytes: net.tx };
