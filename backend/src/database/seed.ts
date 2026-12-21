@@ -1,4 +1,6 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 import { config } from '../config/index';
 import { db } from './connection';
 
@@ -534,6 +536,51 @@ async function seedEggs(nestId: number, defs: EggSeedDefinition[], features: str
     }
 }
 
+/** Creates or updates one egg per JSON file in backend/seeders/eggs/custom. */
+async function seedJsonEggs(nestId: number): Promise<void> {
+    const dir = path.join(process.cwd(), 'backend', 'seeders', 'eggs', 'custom');
+    if (!fs.existsSync(dir)) return;
+    for (const file of fs.readdirSync(dir).filter((f) => f.endsWith('.json'))) {
+        try {
+            const def = JSON.parse(fs.readFileSync(path.join(dir, file), 'utf8'));
+            if (!def.name || !['nodejs', 'python'].includes(def.softwareType)) throw new Error('name or softwareType is invalid');
+            const startup = def.startup || 'auto';
+            const images = JSON.stringify(def.softwareType === 'nodejs' ? { 'Host Node.js': 'host:node' } : { 'Host Python': 'host:python' });
+            const found = await db.queryOne<{ id: number }>('SELECT id FROM eggs WHERE nest_id = ? AND name = ?', [nestId, def.name]);
+            let eggId: number;
+            if (found) {
+                eggId = found.id;
+                await db.execute('UPDATE eggs SET description = ?, startup = ?, software_type = ? WHERE id = ?', [
+                    def.description || '', startup, def.softwareType, eggId,
+                ]);
+            } else {
+                const res = await db.execute(
+                    `INSERT INTO eggs (uuid, nest_id, author, name, description, features, docker_images,
+                        file_denylist, startup, config_files, config_startup, config_logs, config_stop, software_type)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+                    [crypto.randomUUID(), nestId, 'custom@local', def.name, def.description || '', '[]', images,
+                        '[]', startup, '{}', '{}', '{}', '^C', def.softwareType]
+                );
+                eggId = res.insertId as number;
+            }
+            for (const v of def.variables || []) {
+                const values = [v.name || v.env, v.description || '', String(v.default ?? ''), v.editable === false ? 0 : 1, v.rules || 'nullable|string'];
+                const row = await db.queryOne<{ id: number }>('SELECT id FROM egg_variables WHERE egg_id = ? AND env_variable = ?', [eggId, v.env]);
+                if (row) {
+                    await db.execute('UPDATE egg_variables SET name = ?, description = ?, default_value = ?, user_editable = ?, rules = ? WHERE id = ?', [...values, row.id]);
+                } else {
+                    await db.execute(
+                        'INSERT INTO egg_variables (name, description, default_value, user_editable, rules, egg_id, env_variable, user_viewable) VALUES (?, ?, ?, ?, ?, ?, ?, 1)',
+                        [...values, eggId, v.env]
+                    );
+                }
+            }
+        } catch (err) {
+            console.error(`Custom egg ${file} skipped: ${(err as Error).message}`);
+        }
+    }
+}
+
 export async function runSeeders(): Promise<void> {
     await db.init();
 
@@ -610,6 +657,7 @@ export async function runSeeders(): Promise<void> {
         botNest = { id: res.insertId };
     }
     await seedEggs(botNest.id, DISCORD_BOT_EGGS, []);
+    await seedJsonEggs(botNest.id);
 
     // 5. Seed default settings
     const defaultSettings: Record<string, string> = {
