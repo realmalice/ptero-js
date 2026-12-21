@@ -51,6 +51,22 @@ npm run dev
 
 ---
 
+## Discord Bot Hosting
+
+You can use this panel to host Discord bots written in **Node.js** (discord.js) or **Python** (discord.py).
+
+1. In **Admin → Servers → Create New**, pick **Discord Bots → My Discord Bot** or **My Python Bot**.
+2. Upload your files in the File Manager, or set `GIT_ADDRESS` (and `BRANCH`) in the **Startup** tab and reinstall.
+3. Set the main file (`MAIN_FILE` or `PY_FILE`), or leave it blank to auto-detect.
+4. Press **Start**. Missing packages are installed from `package.json` or `requirements.txt`.
+
+- Bots use the Node.js and Python installed on the VPS, so install the version your bot needs.
+- Python bots need `python3-venv`.
+- For private repos, set `USERNAME` and `ACCESS_TOKEN`.
+- Edit the eggs in `backend/seeders/eggs/custom/*.json`, then restart the panel.
+
+---
+
 ## Supported Software & Java
 
 **Minecraft Software**
