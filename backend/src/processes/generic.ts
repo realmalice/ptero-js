@@ -207,11 +207,23 @@ export async function installGenericServer(opts: GenericInstallOptions): Promise
         await run('npm', ['install', '--omit=dev', '--no-audit', '--no-fund'], workDir, env, onLog);
     }
 
-    if (software === 'python' && fs.existsSync(path.join(workDir, 'requirements.txt'))) {
-        onLog('Creating Python virtual environment (.venv)');
-        await run('python3', ['-m', 'venv', '.venv'], workDir, env, onLog);
-        onLog('Installing Python dependencies (pip install -r requirements.txt)');
-        await run(path.join(workDir, '.venv', 'bin', 'pip'), ['install', '--no-cache-dir', '-r', 'requirements.txt'], workDir, env, onLog);
+    if (software === 'python') {
+        const requirements = (envMap.REQUIREMENTS_FILE || '').trim() || 'requirements.txt';
+        const hasRequirements = fs.existsSync(resolveWorkDir(workDir, requirements));
+        const extra = (envMap.PY_PACKAGES || '').split(/\s+/).filter(Boolean);
+        for (const name of extra) {
+            if (!/^[A-Za-z0-9][A-Za-z0-9._-]*(\[[A-Za-z0-9,._-]+\])?([<>=!~]=?[A-Za-z0-9.*]+)?$/.test(name)) {
+                throw new Error(`Invalid package name: ${name}`);
+            }
+        }
+        if (hasRequirements || extra.length) {
+            onLog('Creating Python virtual environment (.venv)');
+            await run('python3', ['-m', 'venv', '.venv'], workDir, env, onLog);
+            const pip = path.join(workDir, '.venv', 'bin', 'pip');
+            if (extra.length) await run(pip, ['install', '--no-cache-dir', ...extra], workDir, env, onLog);
+            if (hasRequirements) await run(pip, ['install', '--no-cache-dir', '-r', requirements], workDir, env, onLog);
+            fs.writeFileSync(path.join(workDir, '.venv', '.installed'), '');
+        }
     }
     onLog('Install complete.');
 }
