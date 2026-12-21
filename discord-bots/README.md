@@ -43,7 +43,7 @@ In your panel: **Account → API Credentials → Create**. This must be a *clien
 cd node-bot
 cp .env.example .env        # fill it in
 npm install
-npm run deploy              # registers the slash commands (re-run when you add/change commands)
+npm run deploy              # optional: the bot also registers its commands on every start
 npm start
 ```
 
@@ -59,6 +59,17 @@ pip install -r requirements.txt
 cp .env.example .env        # fill it in
 python bot.py               # syncs the slash commands on startup
 ```
+
+## 3c. Run the bot inside the panel (Nest: "Discord Bots")
+
+ptero-js ships a **Discord Bots** nest with two eggs: **Discord Bot (Node.js)** and **Discord Bot (Python)**. They run on the host like any other server (no Docker), with Console, Start/Stop/Restart, File Manager and Startup variables.
+
+1. Pull the latest panel and restart it (`bash install.sh restart` or `pm2 restart ptero-js`). On start it adds the nest and eggs automatically.
+2. Admin → Servers → Create New. Pick nest **Discord Bots** and the egg you want. Memory/CPU/disk can be `0` (unlimited). Any allocation works (the bot does not listen on a port). The Docker image dropdown is ignored for bots.
+3. Fill the variables: `DISCORD_TOKEN`, `DISCORD_CLIENT_ID` (Node egg only), `DISCORD_GUILD_ID`, `PANEL_URL`, `PANEL_API_KEY`, `ALLOWED_USER_IDS`. The Git repo defaults to this repository and the start directory to `discord-bots/node-bot` (or `python-bot`).
+4. Create the server. The installer clones the repo and runs `npm install` / creates a `.venv` and runs `pip install -r requirements.txt`. Then press **Start**; the console should print `Logged in as ...`.
+
+Host requirements: `git`, plus Node.js 20+ (Node egg) or Python 3.10+ with the `venv` module (Python egg; on Debian/Ubuntu: `apt install python3-venv`). Settings come from the Startup variables (environment), so no `.env` file is needed. Slash commands are registered automatically on every start (`AUTO_DEPLOY=0` disables that). Run only one bot per Discord token.
 
 ## 4. Keep it running
 

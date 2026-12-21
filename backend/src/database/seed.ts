@@ -22,6 +22,53 @@ export interface EggSeedDefinition {
     }>;
 }
 
+const BOT_COMMON_VARIABLES: EggSeedDefinition['variables'] = [
+    { name: 'Git Repo Address', description: 'https:// repo to clone on install. Leave empty if you upload files yourself.', env_variable: 'GIT_ADDRESS', default_value: 'https://github.com/realmalice/ptero-js', user_viewable: true, user_editable: true, rules: 'nullable|string|max:200' },
+    { name: 'Install Branch', description: 'Branch to clone (empty = default branch).', env_variable: 'BRANCH', default_value: 'main', user_viewable: true, user_editable: true, rules: 'nullable|string|max:100' },
+    { name: 'User Uploaded Files', description: '1 = skip git clone and use files uploaded in the File Manager.', env_variable: 'USER_UPLOAD', default_value: '0', user_viewable: true, user_editable: true, rules: 'required|boolean' },
+    { name: 'Discord Bot Token', description: 'Bot token from the Discord Developer Portal.', env_variable: 'DISCORD_TOKEN', default_value: '', user_viewable: true, user_editable: true, rules: 'required|string|max:200' },
+    { name: 'Discord Guild ID', description: 'Your Discord server ID (makes slash commands appear instantly).', env_variable: 'DISCORD_GUILD_ID', default_value: '', user_viewable: true, user_editable: true, rules: 'nullable|string|max:30' },
+    { name: 'Panel URL', description: 'Address of this panel, no trailing slash (e.g. http://127.0.0.1:3000).', env_variable: 'PANEL_URL', default_value: 'http://127.0.0.1:3000', user_viewable: true, user_editable: true, rules: 'required|string|max:200' },
+    { name: 'Panel API Key', description: 'Client API key (ptlc_...) from Account > API Credentials.', env_variable: 'PANEL_API_KEY', default_value: '', user_viewable: true, user_editable: true, rules: 'required|string|max:200' },
+    { name: 'Allowed User IDs', description: 'Comma-separated Discord user IDs allowed to use the bot.', env_variable: 'ALLOWED_USER_IDS', default_value: '', user_viewable: true, user_editable: true, rules: 'nullable|string|max:500' },
+    { name: 'Allowed Role IDs', description: 'Comma-separated Discord role IDs allowed to use the bot.', env_variable: 'ALLOWED_ROLE_IDS', default_value: '', user_viewable: true, user_editable: true, rules: 'nullable|string|max:500' },
+    { name: 'Status Channel ID', description: 'Optional channel for the live status board.', env_variable: 'STATUS_CHANNEL_ID', default_value: '', user_viewable: true, user_editable: true, rules: 'nullable|string|max:30' },
+];
+
+const DISCORD_BOT_EGGS: EggSeedDefinition[] = [
+    {
+        name: 'Discord Bot (Node.js)',
+        softwareType: 'nodejs',
+        description: 'discord.js bot that controls this panel (/servers, /status, /power, /console, /backup). Needs Node.js 20+ on the host.',
+        startup: 'node {{MAIN_FILE}}',
+        dockerImages: { 'Host Node.js': 'host:node' },
+        configFiles: {},
+        configStartup: { done: 'Logged in as' },
+        configStop: '^C',
+        variables: [
+            ...BOT_COMMON_VARIABLES,
+            { name: 'Start Directory', description: 'Folder (inside the server) that holds the bot.', env_variable: 'START_DIR', default_value: 'discord-bots/node-bot', user_viewable: true, user_editable: true, rules: 'nullable|string|max:200' },
+            { name: 'Main File', description: 'File to run with node.', env_variable: 'MAIN_FILE', default_value: 'src/index.js', user_viewable: true, user_editable: true, rules: 'required|string|max:200' },
+            { name: 'Discord Client ID', description: 'Application ID from the Discord Developer Portal.', env_variable: 'DISCORD_CLIENT_ID', default_value: '', user_viewable: true, user_editable: true, rules: 'required|string|max:30' },
+        ],
+    },
+    {
+        name: 'Discord Bot (Python)',
+        softwareType: 'python',
+        description: 'discord.py bot that controls this panel (/servers, /status, /power, /console, /backup). Needs Python 3.10+ (with venv) on the host.',
+        startup: 'python3 {{MAIN_FILE}}',
+        dockerImages: { 'Host Python': 'host:python' },
+        configFiles: {},
+        configStartup: { done: 'Logged in as' },
+        configStop: '^C',
+        variables: [
+            ...BOT_COMMON_VARIABLES,
+            { name: 'Start Directory', description: 'Folder (inside the server) that holds the bot.', env_variable: 'START_DIR', default_value: 'discord-bots/python-bot', user_viewable: true, user_editable: true, rules: 'nullable|string|max:200' },
+            { name: 'Main File', description: 'File to run with python.', env_variable: 'MAIN_FILE', default_value: 'bot.py', user_viewable: true, user_editable: true, rules: 'required|string|max:200' },
+        ],
+    },
+];
+
 const MINECRAFT_EGGS: EggSeedDefinition[] = [
     {
         name: 'Paper',
@@ -418,6 +465,75 @@ const MINECRAFT_EGGS: EggSeedDefinition[] = [
     },
 ];
 
+async function seedEggs(nestId: number, defs: EggSeedDefinition[], features: string[]): Promise<void> {
+    for (const def of defs) {
+        const existingEgg = await db.queryOne<{ id: number; docker_images: string }>(
+            'SELECT id, docker_images FROM eggs WHERE nest_id = ? AND software_type = ?',
+            [nestId, def.softwareType]
+        );
+        if (existingEgg) {
+            try {
+                const parsed = JSON.parse(existingEgg.docker_images || '{}') as Record<string, string>;
+                let updated = false;
+                for (const [label, image] of Object.entries(def.dockerImages)) {
+                    if (!(label in parsed)) {
+                        parsed[label] = image;
+                        updated = true;
+                    }
+                }
+                if (updated) {
+                    await db.execute('UPDATE eggs SET docker_images = ? WHERE id = ?', [
+                        JSON.stringify(parsed),
+                        existingEgg.id,
+                    ]);
+                }
+            } catch {
+                // ignore malformed custom docker_images JSON
+            }
+        } else {
+            const eggRes = await db.execute(
+                `INSERT INTO eggs (
+                    uuid, nest_id, author, name, description, features, docker_images,
+                    file_denylist, startup, config_files, config_startup, config_logs, config_stop, software_type
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+                [
+                    crypto.randomUUID(),
+                    nestId,
+                    'parker@pterodactyl.io',
+                    def.name,
+                    def.description,
+                    JSON.stringify(features),
+                    JSON.stringify(def.dockerImages),
+                    JSON.stringify([]),
+                    def.startup,
+                    JSON.stringify(def.configFiles),
+                    JSON.stringify(def.configStartup),
+                    JSON.stringify({}),
+                    def.configStop,
+                    def.softwareType,
+                ]
+            );
+            for (const v of def.variables) {
+                await db.execute(
+                    `INSERT INTO egg_variables (
+                        egg_id, name, description, env_variable, default_value, user_viewable, user_editable, rules
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+                    [
+                        eggRes.insertId,
+                        v.name,
+                        v.description,
+                        v.env_variable,
+                        v.default_value,
+                        v.user_viewable ? 1 : 0,
+                        v.user_editable ? 1 : 0,
+                        v.rules,
+                    ]
+                );
+            }
+        }
+    }
+}
+
 export async function runSeeders(): Promise<void> {
     await db.init();
 
@@ -480,72 +596,20 @@ export async function runSeeders(): Promise<void> {
         nest = { id: res.insertId };
     }
 
-    for (const def of MINECRAFT_EGGS) {
-        const existingEgg = await db.queryOne<{ id: number; docker_images: string }>(
-            'SELECT id, docker_images FROM eggs WHERE nest_id = ? AND software_type = ?',
-            [nest.id, def.softwareType]
-        );
-        if (existingEgg) {
-            try {
-                const parsed = JSON.parse(existingEgg.docker_images || '{}') as Record<string, string>;
-                let updated = false;
-                for (const [label, image] of Object.entries(def.dockerImages)) {
-                    if (!(label in parsed)) {
-                        parsed[label] = image;
-                        updated = true;
-                    }
-                }
-                if (updated) {
-                    await db.execute('UPDATE eggs SET docker_images = ? WHERE id = ?', [
-                        JSON.stringify(parsed),
-                        existingEgg.id,
-                    ]);
-                }
-            } catch {
-                // ignore malformed custom docker_images JSON
-            }
-        } else {
-            const eggRes = await db.execute(
-                `INSERT INTO eggs (
-                    uuid, nest_id, author, name, description, features, docker_images,
-                    file_denylist, startup, config_files, config_startup, config_logs, config_stop, software_type
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-                [
-                    crypto.randomUUID(),
-                    nest.id,
-                    'parker@pterodactyl.io',
-                    def.name,
-                    def.description,
-                    JSON.stringify(['eula', 'java_version', 'pid_limit']),
-                    JSON.stringify(def.dockerImages),
-                    JSON.stringify([]),
-                    def.startup,
-                    JSON.stringify(def.configFiles),
-                    JSON.stringify(def.configStartup),
-                    JSON.stringify({}),
-                    def.configStop,
-                    def.softwareType,
-                ]
-            );
-            for (const v of def.variables) {
-                await db.execute(
-                    `INSERT INTO egg_variables (
-                        egg_id, name, description, env_variable, default_value, user_viewable, user_editable, rules
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-                    [
-                        eggRes.insertId,
-                        v.name,
-                        v.description,
-                        v.env_variable,
-                        v.default_value,
-                        v.user_viewable ? 1 : 0,
-                        v.user_editable ? 1 : 0,
-                        v.rules,
-                    ]
-                );
-            }
-        }
+    await seedEggs(nest.id, MINECRAFT_EGGS, ['eula', 'java_version', 'pid_limit']);
+
+    // 4b. Seed Discord Bots nest (Node.js / Python runtimes, run directly on the host)
+    let botNest = await db.queryOne<{ id: number }>('SELECT id FROM nests WHERE name = ?', ['Discord Bots']);
+    if (!botNest) {
+        const res = await db.execute('INSERT INTO nests (uuid, author, name, description) VALUES (?, ?, ?, ?)', [
+            crypto.randomUUID(),
+            'support@pterodactyl.io',
+            'Discord Bots',
+            'Run Discord bots (Node.js or Python) as normal servers, including the bots that control this panel.',
+        ]);
+        botNest = { id: res.insertId };
     }
+    await seedEggs(botNest.id, DISCORD_BOT_EGGS, []);
 
     // 5. Seed default settings
     const defaultSettings: Record<string, string> = {

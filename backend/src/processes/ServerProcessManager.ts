@@ -8,6 +8,7 @@ import { ensureJavaRuntime } from '../minecraft/java';
 import { installMinecraftServer, SupportedSoftware, writeEulaFile, writeServerProperties } from '../minecraft/software';
 import { logger } from '../utils/logger';
 import { buildSafeServerJavaArgs } from '../utils/startup';
+import { buildChildEnv, buildGenericLaunch, installGenericServer, isGenericSoftware, resolveWorkDir } from './generic';
 
 export type ServerPowerState = 'offline' | 'starting' | 'running' | 'stopping';
 
@@ -347,6 +348,21 @@ class ServerProcessManager {
         this.emit(server.uuid, 'install started', '');
 
         try {
+            if (isGenericSoftware(server.software_type)) {
+                await installGenericServer({
+                    serverDir,
+                    software: server.software_type,
+                    envMap,
+                    baseEnv: this.baseChildEnv(serverDir, server.primary_port),
+                    onLog: (line) => this.appendLog(server.uuid, managed, line, 'install output'),
+                });
+                await db.execute('UPDATE servers SET status = NULL, installed_at = CURRENT_TIMESTAMP WHERE id = ?', [
+                    server.id,
+                ]);
+                this.emit(server.uuid, 'install completed', '');
+                return;
+            }
+
             const software = (server.software_type || 'paper') as SupportedSoftware;
             const mcVersion = envMap.MINECRAFT_VERSION || 'latest';
             const jarFile = envMap.SERVER_JARFILE || 'server.jar';
@@ -445,6 +461,12 @@ class ServerProcessManager {
         }
 
         const serverDir = this.getServerDir(server.uuid);
+
+        if (isGenericSoftware(server.software_type)) {
+            await this.startGenericServer(server, envMap, managed, serverDir);
+            return;
+        }
+
         let mcVersion = envMap.MINECRAFT_VERSION || 'latest';
         if (mcVersion === 'latest' && fs.existsSync(path.join(serverDir, '.mc-version'))) {
             const detected = fs.readFileSync(path.join(serverDir, '.mc-version'), 'utf8').trim();
@@ -531,6 +553,24 @@ class ServerProcessManager {
             },
         });
 
+        this.attachChild(serverId, server, managed, child);
+    }
+
+    private baseChildEnv(serverDir: string, port?: number | null): Record<string, string> {
+        return {
+            PATH: process.env.PATH || '/usr/local/bin:/usr/bin:/bin',
+            HOME: serverDir,
+            TMPDIR: process.env.TMPDIR || os.tmpdir(),
+            USER: process.env.USER || 'ptero',
+            SERVER_PORT: String(port || 25565),
+            TERM: 'dumb',
+            LANG: process.env.LANG || 'C.UTF-8',
+            LC_ALL: process.env.LC_ALL || 'C.UTF-8',
+        };
+    }
+
+    /** Wires logging, state tracking, exit handling and the auto-restart policy to a spawned child. */
+    private attachChild(serverId: number, server: any, managed: ManagedServer, child: ChildProcess): void {
         managed.process = child;
 
         let doneToken = ')! For help, type ';
@@ -638,6 +678,52 @@ class ServerProcessManager {
         });
     }
 
+    /** Node.js / Python (non-Java) servers, e.g. the Discord Bots nest. */
+    private async startGenericServer(
+        server: any,
+        envMap: Record<string, string>,
+        managed: ManagedServer,
+        serverDir: string
+    ): Promise<void> {
+        const software = server.software_type as 'nodejs' | 'python';
+        const workDir = resolveWorkDir(serverDir, envMap.START_DIR);
+        const fail = (msg: string): never => {
+            this.appendLog(server.uuid, managed, msg, 'daemon error');
+            throw new Error(msg);
+        };
+
+        if (!fs.existsSync(workDir) || fs.readdirSync(workDir).length === 0) {
+            this.appendLog(server.uuid, managed, 'No files found — running installer first...', 'daemon message');
+            await this.installServer(server.id);
+        }
+        if (!fs.existsSync(workDir)) fail(`Start directory "${envMap.START_DIR || '.'}" does not exist. Check the Startup tab.`);
+
+        const { command, args } = buildGenericLaunch(
+            server.startup,
+            {
+                ...envMap,
+                SERVER_MEMORY: server.memory,
+                SERVER_IP: server.primary_ip || '0.0.0.0',
+                SERVER_PORT: server.primary_port || 25565,
+            },
+            workDir
+        );
+
+        managed.state = 'starting';
+        managed.stopRequested = false;
+        managed.startedAt = Date.now();
+        this.emit(server.uuid, 'status', 'starting');
+        this.appendLog(server.uuid, managed, `Starting ${software} process: ${command} ${args.join(' ')}`, 'daemon message');
+
+        const child = spawn(command, args, {
+            cwd: workDir,
+            stdio: ['pipe', 'pipe', 'pipe'],
+            env: buildChildEnv(this.baseChildEnv(serverDir, server.primary_port), envMap, software),
+        });
+        managed.process = child;
+        this.attachChild(server.id, server, managed, child);
+    }
+
     async stopServer(serverId: number, forceKill = false): Promise<void> {
         const { server } = await this.loadServerContext(serverId);
         const managed = this.servers.get(server.uuid);
@@ -659,6 +745,17 @@ class ServerProcessManager {
         }
 
         const stopCmd = server.config_stop || 'stop';
+        if (isGenericSoftware(server.software_type) || stopCmd.startsWith('^')) {
+            // No console "stop" command for bots: SIGINT == Ctrl+C, escalate if it hangs.
+            managed.process.kill('SIGINT');
+            managed.stopTimer = setTimeout(() => {
+                if (managed.process) {
+                    this.appendLog(server.uuid, managed, 'Graceful stop timed out; sending SIGKILL...', 'daemon message');
+                    managed.process.kill('SIGKILL');
+                }
+            }, 10000);
+            return;
+        }
         try {
             if (managed.process.stdin?.writable) {
                 managed.process.stdin.write(stopCmd + '\n');

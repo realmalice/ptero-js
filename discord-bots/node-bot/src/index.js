@@ -2,6 +2,7 @@ import { Client, Events, GatewayIntentBits } from 'discord.js';
 import { assertConfig, config } from './config.js';
 import { loadCommands } from './commands/index.js';
 import { PteroClient } from './pterodactyl.js';
+import { registerCommands } from './register.js';
 import { startStatusBoard } from './statusBoard.js';
 import { EPHEMERAL, errorMessage, isAuthorized } from './util.js';
 
@@ -13,6 +14,16 @@ const client = new Client({ intents: [GatewayIntentBits.Guilds] });
 
 client.once(Events.ClientReady, async (c) => {
   console.log(`Logged in as ${c.user.tag} — ${commands.size} commands loaded`);
+  // Register slash commands on every start so the bot works when run from the panel
+  // (no separate `npm run deploy` step). Set AUTO_DEPLOY=0 to skip.
+  if (process.env.AUTO_DEPLOY !== '0') {
+    try {
+      const r = await registerCommands(commands);
+      console.log(`Registered ${r.count} slash command(s) ${r.scope}`);
+    } catch (err) {
+      console.error(`Command registration failed: ${err.message}`);
+    }
+  }
   try {
     const servers = await ptero.listServers({ force: true });
     console.log(`Panel OK: ${servers.length} server(s) visible`);
