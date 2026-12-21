@@ -74,6 +74,19 @@ export function validateGitAddress(address: string): string {
     return trimmed.endsWith('.git') ? trimmed : `${trimmed}.git`;
 }
 
+const redact = (text: string) => text.replace(/\/\/[^/@\s]+@/g, '//***@');
+
+/** Space-separated npm package names; anything that looks like an option or URL is rejected. */
+function packageList(value: string | undefined): string[] {
+    const names = (value || '').split(/\s+/).filter(Boolean);
+    for (const name of names) {
+        if (!/^(@[a-z0-9._~-]+\/)?[a-z0-9][a-z0-9._~-]*(@[A-Za-z0-9.^~-]+)?$/i.test(name)) {
+            throw new Error(`Invalid package name: ${name}`);
+        }
+    }
+    return names;
+}
+
 function run(
     command: string,
     args: string[],
@@ -87,7 +100,7 @@ function run(
         const timer = setTimeout(() => child.kill('SIGKILL'), timeoutMs);
         const forward = (chunk: Buffer) => {
             for (const line of chunk.toString('utf8').split(/\r?\n/)) {
-                if (line.trim()) onLog(line);
+                if (line.trim()) onLog(redact(line));
             }
         };
         child.stdout.on('data', forward);
@@ -99,7 +112,7 @@ function run(
         child.on('close', (code) => {
             clearTimeout(timer);
             if (code === 0) resolve();
-            else reject(new Error(`"${command} ${args.join(' ')}" exited with code ${code}`));
+            else reject(new Error(redact(`"${command} ${args.join(' ')}" exited with code ${code}`)));
         });
     });
 }
@@ -160,9 +173,14 @@ export async function installGenericServer(opts: GenericInstallOptions): Promise
             await run('git', ['pull', '--ff-only'], serverDir, env, onLog);
         } else if (fs.readdirSync(serverDir).length === 0) {
             onLog(`Cloning ${url}`);
+            const user = (envMap.USERNAME || '').trim();
+            const token = (envMap.ACCESS_TOKEN || '').trim();
+            const cloneUrl = user && token
+                ? url.replace('https://', `https://${encodeURIComponent(user)}:${encodeURIComponent(token)}@`)
+                : url;
             const args = ['clone', '--depth', '1'];
             if (branch) args.push('--branch', branch);
-            args.push('--', url, '.');
+            args.push('--', cloneUrl, '.');
             await run('git', args, serverDir, env, onLog);
         } else {
             onLog('Server directory is not empty and has no .git — skipping clone.');
@@ -175,6 +193,13 @@ export async function installGenericServer(opts: GenericInstallOptions): Promise
     if (!fs.existsSync(workDir)) {
         onLog(`Start directory "${envMap.START_DIR || '.'}" does not exist yet; skipping dependency install.`);
         return;
+    }
+
+    if (software === 'nodejs') {
+        const remove = packageList(envMap.UNNODE_PACKAGES);
+        if (remove.length) await run('npm', ['uninstall', ...remove], workDir, env, onLog);
+        const add = packageList(envMap.NODE_PACKAGES);
+        if (add.length) await run('npm', ['install', ...add], workDir, env, onLog);
     }
 
     if (software === 'nodejs' && fs.existsSync(path.join(workDir, 'package.json'))) {
