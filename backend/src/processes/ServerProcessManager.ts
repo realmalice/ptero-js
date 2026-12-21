@@ -696,19 +696,24 @@ class ServerProcessManager {
         const missingDeps = software === 'nodejs' && hasMissingNodeDependencies(workDir);
         const autoUpdate = ['1', 'true'].includes((envMap.AUTO_UPDATE || '0').toLowerCase())
             && fs.existsSync(path.join(serverDir, '.git'));
-        if (empty || missingDeps || autoUpdate) {
+        const extraPackages = !!(envMap.NODE_PACKAGES?.trim() || envMap.UNNODE_PACKAGES?.trim());
+        const missingPython = software === 'python'
+            && !fs.existsSync(path.join(workDir, '.venv', '.installed'))
+            && (!!envMap.PY_PACKAGES?.trim()
+                || fs.existsSync(path.join(workDir, envMap.REQUIREMENTS_FILE?.trim() || 'requirements.txt')));
+        if (empty || missingDeps || missingPython || autoUpdate || extraPackages) {
             this.appendLog(server.uuid, managed, 'Running installer before start...', 'daemon message');
             await this.installServer(server.id);
         }
         if (!fs.existsSync(workDir)) fail(`Start directory "${envMap.START_DIR || '.'}" does not exist. Check the Startup tab.`);
 
         const auto = !server.startup?.trim() || server.startup.trim().toLowerCase() === 'auto';
-        const template = auto ? (software === 'nodejs' ? 'node {{MAIN_FILE}}' : 'python3 {{MAIN_FILE}}') : server.startup;
+        const template = auto ? (software === 'nodejs' ? 'node {{MAIN_FILE}} {{NODE_ARGS}}' : 'python3 {{MAIN_FILE}}') : server.startup;
         const { command, args } = buildGenericLaunch(
             template,
             {
                 ...envMap,
-                MAIN_FILE: detectMainFile(workDir, software, envMap.MAIN_FILE),
+                MAIN_FILE: detectMainFile(workDir, software, (software === 'python' && envMap.PY_FILE) || envMap.MAIN_FILE),
                 SERVER_MEMORY: server.memory,
                 SERVER_IP: server.primary_ip || '0.0.0.0',
                 SERVER_PORT: server.primary_port || 25565,
